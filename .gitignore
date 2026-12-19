@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.DS_Store
+*_集計結果.csv
