@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
+import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
@@ -209,6 +212,11 @@ def summary_rows(summaries: list[StudentSummary]) -> list[list[str]]:
     ]
 
 
+def format_timestamp(when: datetime) -> str:
+    """集計日時の表記（例: 2026年12月19日13:30現在）"""
+    return f"{when.year}年{when.month}月{when.day}日{when.hour}:{when.minute:02d}現在"
+
+
 def _display_width(text: str) -> int:
     """全角文字を幅2として数える（ターミナルで列をそろえるため）"""
     return sum(2 if unicodedata.east_asian_width(c) in "WFA" else 1 for c in text)
@@ -219,7 +227,11 @@ def _pad(text: str, width: int, right: bool = False) -> str:
     return space + text if right else text + space
 
 
-def format_table(summaries: list[StudentSummary], overall: Decimal | None = None) -> str:
+def format_table(
+    summaries: list[StudentSummary],
+    overall: Decimal | None = None,
+    summarized_at: datetime | None = None,
+) -> str:
     """ターミナル表示用の表を作る"""
     rows = summary_rows(summaries)
     # 数字の列は右寄せ
@@ -233,7 +245,10 @@ def format_table(summaries: list[StudentSummary], overall: Decimal | None = None
         return "  ".join(_pad(c, w, ra) for c, w, ra in zip(cells, widths, right_align)).rstrip()
 
     total_width = sum(widths) + 2 * (len(widths) - 1)
-    out = ["===== スコア集計結果 =====", line(OUTPUT_HEADER), "-" * total_width]
+    out = ["===== スコア集計結果 ====="]
+    if summarized_at is not None:
+        out.append(format_timestamp(summarized_at))
+    out += [line(OUTPUT_HEADER), "-" * total_width]
     out += [line(r) for r in rows]
     out.append("-" * total_width)
     if overall is not None:
@@ -241,10 +256,14 @@ def format_table(summaries: list[StudentSummary], overall: Decimal | None = None
     return "\n".join(out)
 
 
-def save_summary(path: str | Path, summaries: list[StudentSummary]) -> None:
-    """集計結果をCSVに保存する（元のデータは書き換えない）"""
+def save_summary(path: str | Path, summaries: list[StudentSummary], summarized_at: datetime) -> None:
+    """集計結果をCSVに保存する（元のデータは書き換えない）
+
+    1行目に集計日時、2行目に見出し、3行目から結果を書く。
+    """
     with open(path, "w", encoding=OUTPUT_ENCODING, newline="") as f:
         writer = csv.writer(f)
+        writer.writerow([format_timestamp(summarized_at)])
         writer.writerow(OUTPUT_HEADER)
         writer.writerows(summary_rows(summaries))
 
@@ -253,6 +272,17 @@ def default_output_path(input_path: str | Path) -> Path:
     """sample.csv → sample_集計結果.csv"""
     p = Path(input_path)
     return p.with_name(f"{p.stem}_集計結果.csv")
+
+
+def open_file(path: str | Path) -> None:
+    """ファイルをOSの標準アプリ（ExcelやNumbersなど）で開く"""
+    path = str(path)
+    if sys.platform.startswith("win"):
+        os.startfile(path)  # type: ignore[attr-defined]  # Windowsだけにある関数
+    elif sys.platform == "darwin":
+        subprocess.run(["open", path], check=True)
+    else:
+        subprocess.run(["xdg-open", path], check=True)
 
 
 # ---------------------------------------------------------------------------
@@ -285,8 +315,9 @@ def run_gui() -> None:
                 tkfont.nametofont(named).configure(family=candidate, size=12)
             break
 
-    state: dict = {"path": None, "summaries": None}
+    state: dict = {"path": None, "summaries": None, "summarized_at": None}
     file_var = tk.StringVar(value="ファイルが選ばれていません")
+    timestamp_var = tk.StringVar(value="")
     status_var = tk.StringVar(value="① CSVファイルを選んでください")
     sort_var = tk.BooleanVar(value=False)
 
@@ -303,6 +334,8 @@ def run_gui() -> None:
             return
         state["path"] = Path(path)
         state["summaries"] = None
+        state["summarized_at"] = None
+        timestamp_var.set("")
         file_var.set(str(state["path"]))
         tree.delete(*tree.get_children())
         overall_var.set("")
@@ -324,6 +357,8 @@ def run_gui() -> None:
 
         summaries = summarize(records, sort_by_average=sort_var.get())
         state["summaries"] = summaries
+        state["summarized_at"] = datetime.now()
+        timestamp_var.set(format_timestamp(state["summarized_at"]))
 
         tree.delete(*tree.get_children())
         for row in summary_rows(summaries):
@@ -357,7 +392,7 @@ def run_gui() -> None:
             messagebox.showerror("保存できません", "元のデータと同じファイルには保存できません。\n別の名前を付けてください。")
             return
         try:
-            save_summary(path, state["summaries"])
+            save_summary(path, state["summaries"], state["summarized_at"])
         except OSError as e:
             messagebox.showerror(
                 "保存できませんでした",
@@ -365,7 +400,48 @@ def run_gui() -> None:
             )
             return
         status_var.set(f"保存しました：{path}")
-        messagebox.showinfo("保存しました", f"集計結果を保存しました。\n{path}")
+        show_saved_dialog(path)
+
+    def show_saved_dialog(path: str) -> None:
+        """保存した場所を知らせ、「開く」「閉じる」を選べる小さな画面"""
+        dialog = tk.Toplevel(root)
+        dialog.title("保存しました")
+        dialog.resizable(False, False)
+        dialog.transient(root)
+
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="集計結果を保存しました。").pack(anchor="w")
+        ttk.Label(frame, text=path, wraplength=460).pack(anchor="w", pady=(4, 12))
+
+        def open_and_close() -> None:
+            dialog.destroy()
+            try:
+                open_file(path)
+            except (OSError, subprocess.CalledProcessError) as e:
+                messagebox.showerror(
+                    "開けませんでした",
+                    f"ファイルを開けませんでした。\n保存した場所から直接開いてください。\n\n{path}\n\n{e}",
+                )
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="e")
+        open_btn = ttk.Button(buttons, text="開く", command=open_and_close)
+        open_btn.pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="閉じる", command=dialog.destroy).pack(side="left")
+
+        # Enterキーで「開く」、Escキーで「閉じる」
+        dialog.bind("<Return>", lambda e: open_and_close())
+        dialog.bind("<Escape>", lambda e: dialog.destroy())
+
+        # 元の画面の中央に表示し、閉じるまで元の画面を操作できないようにする
+        dialog.update_idletasks()
+        x = root.winfo_rootx() + (root.winfo_width() - dialog.winfo_width()) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - dialog.winfo_height()) // 3
+        dialog.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        dialog.grab_set()
+        open_btn.focus_set()
+        root.wait_window(dialog)
 
     ttk.Button(top, text="① CSVファイルを選ぶ", command=choose_file).pack(side="left")
     ttk.Button(top, text="② 集計する", command=run_summary).pack(side="left", padx=8)
@@ -375,6 +451,7 @@ def run_gui() -> None:
     ttk.Checkbutton(top, text="平均点の高い順に並べる", variable=sort_var).pack(side="left", padx=16)
 
     ttk.Label(root, textvariable=file_var, padding=(10, 0)).pack(fill="x")
+    ttk.Label(root, textvariable=timestamp_var, padding=(10, 6, 10, 0)).pack(fill="x")
 
     # --- 中央: 結果の表 ---
     middle = ttk.Frame(root, padding=10)
@@ -413,14 +490,15 @@ def run_cli(args: argparse.Namespace) -> int:
         print(f"注意：{w}", file=sys.stderr)
 
     summaries = summarize(records, sort_by_average=args.sort)
-    print(format_table(summaries, overall_average(records)))
+    summarized_at = datetime.now()
+    print(format_table(summaries, overall_average(records), summarized_at))
 
     if args.output:
         if Path(args.output).resolve() == Path(args.csv).resolve():
             print("エラー：元のデータと同じファイルには保存できません。", file=sys.stderr)
             return 1
         try:
-            save_summary(args.output, summaries)
+            save_summary(args.output, summaries, summarized_at)
         except OSError as e:
             print(f"エラー：保存できませんでした（{e}）", file=sys.stderr)
             return 1
